@@ -60,44 +60,68 @@ def collect_load():
     }
 
 
+def _filetime_to_int(ft):
+    """Convert a FILETIME struct to an integer count of 100-ns units."""
+    return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+
+def _system_times():
+    """Return (idle, kernel, user) CPU times in 100-ns units via GetSystemTimes.
+
+    Kernel time includes idle time; user time excludes it.
+    """
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_ulong),
+            ("dwHighDateTime", ctypes.c_ulong),
+        ]
+
+    idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+    if not ctypes.windll.kernel32.GetSystemTimes(
+        ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+    ):
+        raise OSError("GetSystemTimes failed")
+    return (
+        _filetime_to_int(idle),
+        _filetime_to_int(kernel),
+        _filetime_to_int(user),
+    )
+
+
 def _load_windows(cpu_count):
-    """Estimate CPU load on Windows using a simple measurement."""
+    """Measure CPU load on Windows via GetSystemTimes deltas.
+
+    Samples idle/kernel/user CPU times over a short interval and derives the
+    busy fraction. Windows has no load average, so loadavg fields are
+    approximated as the busy fraction scaled by the core count.
+    """
     try:
-        # Measure CPU busy ratio over a short interval
-        start = time.perf_counter()
-        end = start + 0.5
-        iterations = 0
-        while time.perf_counter() < end:
-            iterations += 1
-            if iterations > 10_000_000:
-                break
-        elapsed = time.perf_counter() - start
+        idle1, kernel1, user1 = _system_times()
+        time.sleep(0.5)
+        idle2, kernel2, user2 = _system_times()
 
-        # Simple heuristic: use iteration count as a proxy for CPU activity
-        # This is not perfect but gives a rough estimate
-        # Normalize: on a typical CPU, ~20M iterations in 0.5s = 100% busy
-        cpu_usage = round(min(100.0, (iterations / 10_000_000) * 100), 2)
+        idle_delta = idle2 - idle1
+        total_delta = (kernel2 + user2) - (kernel1 + user1)
+        if total_delta <= 0 or idle_delta < 0:
+            raise ValueError("non-monotonic CPU time counters")
 
-        # Estimate load averages from CPU usage (approximation)
-        loadavg_1m = round(cpu_usage / 100 * cpu_count, 2)
-        loadavg_5m = round(cpu_usage / 100 * cpu_count, 2)
-        loadavg_15m = round(cpu_usage / 100 * cpu_count, 2)
+        cpu_usage = round(min(100.0, max(0.0, (1 - idle_delta / total_delta) * 100)), 2)
 
         return {
-            "loadavg_1m": loadavg_1m,
-            "loadavg_5m": loadavg_5m,
-            "loadavg_15m": loadavg_15m,
+            "loadavg_1m": round(cpu_usage / 100 * cpu_count, 2),
+            "loadavg_5m": round(cpu_usage / 100 * cpu_count, 2),
+            "loadavg_15m": round(cpu_usage / 100 * cpu_count, 2),
             "cpu_count": cpu_count,
             "cpu_usage_pct": cpu_usage,
         }
-    except Exception:
-        # Fallback: report cpu_count only
+    except Exception as e:
         return {
             "loadavg_1m": 0,
             "loadavg_5m": 0,
             "loadavg_15m": 0,
             "cpu_count": cpu_count,
-            "error": "load average estimation not available on this Windows version",
+            "error": f"load measurement failed: {e}",
         }
 
 
